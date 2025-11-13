@@ -1,8 +1,7 @@
 use hoteldusk_tools::util::{Color, ReadExt, WriteExt, decompress};
 use std::{
     error::Error,
-    fs::File,
-    io::{BufWriter, Cursor, Read, Seek},
+    io::{Cursor, Read, Seek},
     path::Path,
 };
 
@@ -130,17 +129,15 @@ fn main() -> Result<(), Box<dyn Error>> {
             (pixel_data, width as u32, height as u32)
         };
 
-        let Ok(file) = File::create(output) else {
-            continue;
-        };
-        let writer = BufWriter::new(file);
-        let mut encoder = png::Encoder::new(writer, w, h);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let Ok(mut writer) = encoder.write_header() else {
-            continue;
-        };
-        writer.write_image_data(&data).ok();
+        let option = zune_png::zune_core::options::EncoderOptions::new(
+            w as usize,
+            h as usize,
+            zune_png::zune_core::colorspace::ColorSpace::RGBA,
+            zune_png::zune_core::bit_depth::BitDepth::Eight,
+        );
+        let mut encoder = zune_png::PngEncoder::new(&data, option);
+        let data = encoder.encode();
+        std::fs::write(output, data).ok();
     }
 
     Ok(())
