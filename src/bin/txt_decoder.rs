@@ -1,10 +1,5 @@
-use hoteldusk_tools::util::ReadExt;
-use std::{
-    error::Error,
-    fs::File,
-    io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
-    path::Path,
-};
+use hoteldusk_tools::util::{ReadExt, decompress};
+use std::{error::Error, path::Path};
 
 fn main() -> Result<(), Box<dyn Error>> {
     let txt_files = std::env::args_os()
@@ -22,30 +17,32 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     for txt_file in &txt_files {
-        let mut file = File::open(txt_file)?;
-        let lines_count: u32 = file.read_le()?;
-        let lines_start = 4 + lines_count * 4;
+        let mut data = std::fs::read(txt_file)?;
 
-        let mut buf = vec![0; 4 * lines_count as usize];
-        file.read_exact(&mut buf)?;
-        let mut lines_table = buf.as_slice();
-
-        let mut buf_reader = BufReader::new(&file);
-        let mut buf_writer = BufWriter::new(vec![]);
-        for _ in 0..lines_count {
-            let mut lines_buf = Vec::new();
-            let offset = lines_start + lines_table.read_le::<u32>()?;
-
-            buf_reader.seek(SeekFrom::Start(offset as u64))?;
-            buf_reader.read_until(0, &mut lines_buf)?;
-
-            // remove null byte
-            lines_buf.pop();
-            buf_writer.write_all(&lines_buf)?;
-            buf_writer.write_all(b"\n")?;
+        if let Ok(decompressed) = decompress(&mut data.as_slice()) {
+            data = decompressed;
         }
 
-        std::fs::write(txt_file, buf_writer.into_inner()?).ok();
+        // text is already in plain-text
+        if !data.iter().any(|&byte| byte == 0) {
+            std::fs::write(txt_file, data)
+                .inspect_err(|err| eprintln!("{err}"))
+                .ok();
+            continue;
+        }
+
+        let lines_count: u32 = data.as_slice().read_le()?;
+        let lines_start = 4 + lines_count * 4;
+        let (_lines_offset, text_data) = data.split_at_mut(lines_start as usize);
+        text_data.iter_mut().for_each(|byte| {
+            if *byte == 0 {
+                *byte = 0x0A; // replace null byte with newline
+            }
+        });
+
+        std::fs::write(txt_file, text_data)
+            .inspect_err(|err| eprintln!("{err}"))
+            .ok();
     }
 
     Ok(())
