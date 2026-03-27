@@ -1,6 +1,6 @@
 // rgba8888 color
 #[derive(Clone, Copy)]
-pub struct Color([u8; 4]);
+pub struct Color(pub [u8; 4]);
 
 impl Color {
     pub fn from_rgb555(bytes: [u8; 2]) -> Self {

@@ -5,4 +5,6 @@ edition = "2024"
 
 [dependencies]
 png = "0.18.0"
+resize = "0.8.9"
+rgb = "0.8.53"
 webp = { version = "0.3.1", default-features = false }

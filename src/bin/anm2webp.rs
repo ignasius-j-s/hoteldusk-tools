@@ -1,4 +1,5 @@
 use hoteldusk_tools::util::{Color, ReadExt};
+use rgb::FromSlice;
 use std::{
     error::Error,
     io::{Cursor, Read, Seek},
@@ -6,9 +7,6 @@ use std::{
 };
 
 const FRAME_DURATION_MS: i32 = 150;
-const MTC_WIDTH: usize = 17;
-const MTC_HEIGHT: usize = 33;
-const MTC_SUFFIX: &str = "m_.mtc";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let anm_files = std::env::args_os()
@@ -24,6 +22,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("Usage: anm2webp anm_file(s) ...");
         return Ok(());
     }
+
+    let mut resizer = resize::new(
+        256,
+        256,
+        512,
+        512,
+        resize::Pixel::RGBA8,
+        resize::Type::Point,
+    )
+    .unwrap();
 
     for file in &anm_files {
         let data = std::fs::read(file)?;
@@ -78,19 +86,17 @@ fn main() -> Result<(), Box<dyn Error>> {
             };
         }
 
-        write_webp(&output, &frames, width as u32, height as u32);
+        for frame in &mut frames {
+            let rotated = rotate_90ccw(frame, width as _, height as _);
+            let enlarged_frame = enlarge_canvas(&rotated, height as _, width as _, 256, 256);
+            let mut resampled_frame = vec![0_u8; 512 * 512 * 4];
+            resizer
+                .resize(enlarged_frame.as_rgba(), resampled_frame.as_rgba_mut())
+                .unwrap();
+            *frame = resampled_frame;
+        }
 
-        if let Some(overlay_frames) = get_overlay_frames(file) {
-            apply_overlay(
-                &mut frames,
-                &overlay_frames,
-                width as usize,
-                height as usize,
-            );
-
-            let output = output.with_extension("mtc.webp");
-            write_webp(&output, &frames, width as u32, height as u32);
-        };
+        write_webp(&output, &frames, 512, 512);
     }
 
     Ok(())
@@ -129,10 +135,9 @@ fn decompress_frame(
     height: u16,
     maybe_prev_frame: Option<&Vec<u8>>,
     palette: &[Color],
-    default_color_index: usize,
+    _default_color_index: usize,
 ) -> Option<Vec<u8>> {
     let palette_count = palette.len();
-    let default_color = palette[default_color_index % palette_count].as_ref();
     let mut frame = Vec::with_capacity(width as usize * height as usize * 4);
 
     // workaround for Br_bracelet_.anm
@@ -154,7 +159,7 @@ fn decompress_frame(
                         let colors = &prev_frame[pos..][..len];
                         frame.extend(colors);
                     }
-                    None => frame.extend(default_color.iter().cycle().take(count * 4)),
+                    None => frame.extend(std::iter::repeat_n(0, count * 4)),
                 }
             }
             // workaround for bradley's bracelet image
@@ -189,115 +194,53 @@ fn decompress_frame(
     Some(frame)
 }
 
-fn get_overlay_frames(anm_file: impl AsRef<Path>) -> Option<Vec<Vec<u8>>> {
-    let anm_file = anm_file.as_ref();
-    let mut mtc_file = anm_file.file_stem()?.to_os_string();
-    mtc_file.push(MTC_SUFFIX);
-    let path = anm_file.with_file_name(mtc_file);
-    let data = std::fs::read(path).ok()?;
-    let mut reader = data.as_slice();
-    let frame_count: u32 = reader.read_le().ok()?;
-    let _unused: [u8; 28] = reader.read_bytes().ok()?;
+fn rotate_90ccw(src: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut dst = vec![0; width * height * 4];
+    let rwidth = height;
 
-    let mut frames = Vec::with_capacity(frame_count as usize);
-    for _ in 0..frame_count {
-        let mut frame = Vec::with_capacity(MTC_WIDTH * MTC_HEIGHT * 4);
-        let mut buf = [0; 2];
+    for y in 0..height {
+        for x in 0..width {
+            let src_index = (y * width + x) * 4;
+            let rx = y;
+            let ry = width - 1 - x;
+            let dst_index = (ry * rwidth + rx) * 4;
 
-        for _ in 0..MTC_WIDTH * MTC_HEIGHT {
-            reader.read_exact(&mut buf).ok()?;
-            frame.extend(Color::from_rgb555(buf).as_ref());
-        }
-
-        frames.push(frame);
-    }
-
-    Some(frames)
-}
-
-fn apply_overlay(frames: &mut [Vec<u8>], overlay_frames: &[Vec<u8>], w: usize, h: usize) {
-    for (frame, overlay) in frames.iter_mut().zip(overlay_frames.iter()) {
-        for (i, pixel) in frame.chunks_exact_mut(4).enumerate() {
-            // this address different orientation between frame and the overlay frame
-            let x = i / w;
-            let y = w - 1 - (i % w);
-            // swap the width and the height argument to address the different orientation
-            let overlay_color = get_overlay_color(overlay, x, y, h, w);
-            let frame_color: [u8; 4] = pixel.try_into().unwrap();
-            let multiplied = multiply_color(frame_color, overlay_color);
-            pixel.copy_from_slice(multiplied.as_slice());
+            dst[dst_index + 0] = src[src_index + 0];
+            dst[dst_index + 1] = src[src_index + 1];
+            dst[dst_index + 2] = src[src_index + 2];
+            dst[dst_index + 3] = src[src_index + 3];
         }
     }
+
+    dst
 }
 
-fn get_overlay_color(overlay_frame: &[u8], x: usize, y: usize, w: usize, h: usize) -> [u8; 4] {
-    let x_scale = (MTC_WIDTH - 1) as f32 / (w - 1) as f32;
-    let y_scale = (MTC_HEIGHT - 1) as f32 / (h - 1) as f32;
+fn enlarge_canvas(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    nwidth: usize,
+    nheight: usize,
+) -> Vec<u8> {
+    if nwidth < width || nheight < height {
+        panic!("new dimensions is smaller");
+    }
 
-    let x = x as f32 * x_scale;
-    let y = y as f32 * y_scale;
+    let mut dst = vec![0; nwidth * nheight * 4];
+    let x_offset = (nwidth - width) / 2;
+    let y_offset = nheight - height;
 
-    let x0 = x.floor() as usize;
-    let x1 = (x + 1.0).min(MTC_WIDTH as f32 - 1.0).floor() as usize;
-    let y0 = y.floor() as usize;
-    let y1 = (y + 1.0).min(MTC_HEIGHT as f32 - 1.0).floor() as usize;
+    for y in 0..height {
+        for x in 0..width {
+            let src_index = (y * width + x) * 4;
+            let dst_index = ((y_offset + y) * nwidth + (x_offset + x)) * 4;
 
-    let get_color = |x, y| -> [u8; 4] {
-        let pos = ((y * MTC_WIDTH) + x) * 4;
-        overlay_frame[pos..][..4].try_into().unwrap()
-    };
+            dst[dst_index + 0] = src[src_index + 0];
+            dst[dst_index + 1] = src[src_index + 1];
+            dst[dst_index + 2] = src[src_index + 2];
+            dst[dst_index + 3] = src[src_index + 3];
+        }
+    }
 
-    let tl = get_color(x0, y0);
-    let tr = get_color(x1, y0);
-    let bl = get_color(x0, y1);
-    let br = get_color(x1, y1);
-
-    let wx = x.fract();
-    let wy = y.fract();
-
-    let lerp_top = lerp_color(tl, tr, wx);
-    let lerp_bottom = lerp_color(bl, br, wx);
-    lerp_color(lerp_top, lerp_bottom, wy)
+    dst
 }
-
-fn lerp_color(color: [u8; 4], color1: [u8; 4], t: f32) -> [u8; 4] {
-    [
-        (color[0] as f32 * (1.0 - t) + color1[0] as f32 * t) as u8,
-        (color[1] as f32 * (1.0 - t) + color1[1] as f32 * t) as u8,
-        (color[2] as f32 * (1.0 - t) + color1[2] as f32 * t) as u8,
-        (color[3] as f32 * (1.0 - t) + color1[3] as f32 * t) as u8,
-    ]
-}
-
-fn multiply_color(color1: [u8; 4], color2: [u8; 4]) -> [u8; 4] {
-    const MAX: u16 = 0xFF;
-    [
-        (u16::from(color1[0]) * u16::from(color2[0]) / MAX) as u8,
-        (u16::from(color1[1]) * u16::from(color2[1]) / MAX) as u8,
-        (u16::from(color1[2]) * u16::from(color2[2]) / MAX) as u8,
-        (u16::from(color1[3]) * u16::from(color2[3]) / MAX) as u8,
-    ]
-}
-
-// fn multiply_color(color1: [u8; 4], color2: [u8; 4]) -> [u8; 4] {
-//     let max = f32::from(u8::MAX);
-//     let color1 = [
-//         f32::from(color1[0]) / max,
-//         f32::from(color1[1]) / max,
-//         f32::from(color1[2]) / max,
-//         f32::from(color1[3]) / max,
-//     ];
-//     let color2 = [
-//         f32::from(color2[0]) / max,
-//         f32::from(color2[1]) / max,
-//         f32::from(color2[2]) / max,
-//         f32::from(color2[3]) / max,
-//     ];
-
-//     [
-//         ((color1[0] * color2[0]) * max) as u8,
-//         ((color1[1] * color2[1]) * max) as u8,
-//         ((color1[2] * color2[2]) * max) as u8,
-//         ((color1[3] * color2[3]) * max) as u8,
-//     ]
-// }
